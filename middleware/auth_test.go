@@ -12,10 +12,12 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/golang-jwt/jwt/v5"
@@ -664,4 +666,58 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
+}
+
+// A key's stored group is a label: it must never widen what its owner may
+// use, whether or not an administrator listed that group as generally usable.
+func TestTokenAuthRoutesWithOwnerGroupRegardlessOfTokenGroup(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	gin.SetMode(gin.TestMode)
+	setupDashboardAuthMiddlewareTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Token{}))
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+
+	originalGroups := setting.UserUsableGroups2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(originalGroups))
+	})
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP","svip":"SVIP"}`))
+
+	user := createMiddlewarePATUser(t, "owner-group-user", "owner-group-pat")
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("group", "vip").Error)
+
+	for index, tokenGroup := range []string{"svip", "auto", "not-a-group"} {
+		t.Run(tokenGroup, func(t *testing.T) {
+			key := fmt.Sprintf("ownergroupkey%02d0123456789abcdefghij", index)
+			require.NoError(t, model.DB.Create(&model.Token{
+				UserId: user.Id, Key: key, Name: tokenGroup, Status: common.TokenStatusEnabled,
+				ExpiredTime: -1, UnlimitedQuota: true, Group: tokenGroup,
+				CrossGroupRetry: true, AutoGroups: `["svip"]`,
+			}).Error)
+
+			var usingGroup, tokenContextGroup string
+			crossGroupRetry := true
+			var hasAutoGroups bool
+			router := gin.New()
+			router.GET("/v1/chat/completions", TokenAuth(), func(c *gin.Context) {
+				usingGroup = common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+				tokenContextGroup = common.GetContextKeyString(c, constant.ContextKeyTokenGroup)
+				crossGroupRetry = common.GetContextKeyBool(c, constant.ContextKeyTokenCrossGroupRetry)
+				_, hasAutoGroups = common.GetContextKey(c, constant.ContextKeyTokenAutoGroups)
+				c.Status(http.StatusOK)
+			})
+			request := httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil)
+			request.Header.Set("Authorization", "Bearer sk-"+key)
+			request.Header.Set("Accept-Language", "en")
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			assert.Equal(t, "vip", usingGroup)
+			assert.Empty(t, tokenContextGroup)
+			assert.False(t, crossGroupRetry)
+			assert.False(t, hasAutoGroups)
+		})
+	}
 }

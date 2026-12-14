@@ -372,6 +372,12 @@ func InitResources() error {
 	}
 	model.InitOptionMap()
 
+	if common.IsMasterNode {
+		if err := service.ClearUnauthorizedTokenGroups(); err != nil {
+			common.SysError(common.LogText("failed to clear unauthorized token groups: %s", err.Error()))
+		}
+	}
+
 	// 清理旧的磁盘缓存文件
 	common.CleanupOldCacheFiles()
 

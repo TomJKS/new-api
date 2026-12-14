@@ -310,6 +310,26 @@ func (token *Token) Insert() error {
 	return err
 }
 
+// ListTokensWithGroup returns every live token that still stores a group.
+func ListTokensWithGroup() ([]Token, error) {
+	var tokens []Token
+	err := DB.Where(commonGroupCol+" <> ?", "").Find(&tokens).Error
+	return tokens, err
+}
+
+// ClearGroupSelection drops the stored group together with the Auto
+// companions that only existed to serve it.
+func (token *Token) ClearGroupSelection() error {
+	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
+		common.SysLog(common.LogText("failed to invalidate token cache before clearing group: %s", cacheErr.Error()))
+	}
+	return DB.Model(&Token{}).Where("id = ?", token.Id).Updates(map[string]any{
+		commonGroupCol:      "",
+		"auto_groups":       "",
+		"cross_group_retry": false,
+	}).Error
+}
+
 // Update Make sure your token's fields is completed, because this will update non-zero values
 func (token *Token) Update() (err error) {
 	// 写库前失效缓存并设置 fence，防止并发读者把过期快照重新写回缓存。
